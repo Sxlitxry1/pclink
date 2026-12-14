@@ -1,0 +1,211 @@
+using System.Net;
+using System.Net.WebSockets;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+
+namespace PCLink.Server.Control;
+
+/// <summary>
+/// WebSocket control endpoint at /v1/control. One authenticated session at a time;
+/// a newer authenticated session replaces the older one.
+/// </summary>
+public sealed class ControlServer(string pcName, DeviceStore devices, PairingWindow pairing) : IAsyncDisposable
+{
+    private const int MaxMessageBytes = 4096;
+    private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(10);
+
+    private readonly Lock _lock = new();
+    private WebApplication? _app;
+    private ActiveSession? _active;
+
+    /// <summary>Raised with the connected device, or null when the session ends. Raised on a thread-pool thread.</summary>
+    public event Action<PairedDevice?>? SessionChanged;
+
+    public IPEndPoint? Endpoint { get; private set; }
+
+    public async Task StartAsync(IPAddress address, int port)
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(k => k.Listen(address, port));
+
+        var app = builder.Build();
+        app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(15) });
+        app.Map("/v1/control", HandleAsync);
+
+        await app.StartAsync();
+        _app = app;
+        Endpoint = new IPEndPoint(address, port);
+        devices.DeviceRevoked += OnDeviceRevoked;
+    }
+
+    public void Disconnect()
+    {
+        lock (_lock) _active?.Cancel.Cancel();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        devices.DeviceRevoked -= OnDeviceRevoked;
+        Disconnect();
+        // ConfigureAwait(false): the tray disposes synchronously on the UI thread at exit.
+        if (_app is not null) await _app.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private void OnDeviceRevoked(PairedDevice device)
+    {
+        lock (_lock)
+        {
+            if (_active?.Device.DeviceId == device.DeviceId) _active.Cancel.Cancel();
+        }
+    }
+
+    private async Task HandleAsync(HttpContext context)
+    {
+        if (!context.WebSockets.IsWebSocketRequest)
+        {
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            return;
+        }
+
+        using var socket = await context.WebSockets.AcceptWebSocketAsync();
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        var connection = new Connection();
+        try
+        {
+            await RunAsync(socket, cancel, connection);
+        }
+        catch (ProtocolException ex)
+        {
+            await TrySendAsync(socket, new { t = "error", code = ex.Message });
+            await TryCloseAsync(socket, WebSocketCloseStatus.PolicyViolation, ex.Message);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException)
+        {
+            // Idle timeout, revoke, replaced session, tray disconnect, or network drop.
+        }
+        finally
+        {
+            socket.Abort();
+            EndSession(connection.Session);
+        }
+    }
+
+    private async Task RunAsync(WebSocket socket, CancellationTokenSource cancel, Connection connection)
+    {
+        var buffer = new byte[MaxMessageBytes];
+
+        while (true)
+        {
+            var message = await ReceiveAsync(socket, buffer, cancel);
+            if (message is null) return;
+            var session = connection.Session;
+
+            switch (message)
+            {
+                case PairRequest pair when session is null:
+                    if (!pairing.TryConsume(pair.Code)) throw new ProtocolException("pairing_failed");
+                    var (device, token) = devices.Add(pair.DeviceName);
+                    await SendAsync(socket, new { t = "paired", deviceId = device.DeviceId, token, pcName }, cancel.Token);
+                    break;
+
+                case Hello hello when session is null:
+                    if (hello.Version != ClientMessageParser.ProtocolVersion) throw new ProtocolException("unsupported_version");
+                    var verified = devices.Verify(hello.DeviceId, hello.Token) ?? throw new ProtocolException("unauthorized");
+                    connection.Session = BeginSession(verified, cancel);
+                    await SendAsync(socket, new { t = "welcome", v = ClientMessageParser.ProtocolVersion, pcName }, cancel.Token);
+                    break;
+
+                case Ping ping when session is not null:
+                    await SendAsync(socket, new { t = "pong", id = ping.Id, ts = ping.Ts }, cancel.Token);
+                    break;
+
+                default:
+                    // Includes any command before hello: nothing runs without an authenticated session.
+                    throw new ProtocolException(session is null ? "unauthorized" : "unexpected_message");
+            }
+        }
+    }
+
+    private ActiveSession BeginSession(PairedDevice device, CancellationTokenSource cancel)
+    {
+        var session = new ActiveSession(device, cancel);
+        lock (_lock)
+        {
+            _active?.Cancel.Cancel();
+            _active = session;
+        }
+        SessionChanged?.Invoke(device);
+        return session;
+    }
+
+    private void EndSession(ActiveSession? session)
+    {
+        if (session is null) return;
+        lock (_lock)
+        {
+            if (_active != session) return; // already replaced by a newer session
+            _active = null;
+        }
+        SessionChanged?.Invoke(null);
+    }
+
+    /// <summary>Returns null when the client closes the socket. Throws on oversized or invalid messages and on idle timeout.</summary>
+    private static async Task<ClientMessage?> ReceiveAsync(WebSocket socket, byte[] buffer, CancellationTokenSource cancel)
+    {
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+        idle.CancelAfter(IdleTimeout);
+
+        var count = 0;
+        while (true)
+        {
+            if (count == buffer.Length) throw new ProtocolException("message_too_large");
+            var result = await socket.ReceiveAsync(buffer.AsMemory(count), idle.Token);
+            if (result.MessageType == WebSocketMessageType.Close)
+            {
+                await TryCloseAsync(socket, WebSocketCloseStatus.NormalClosure, null);
+                return null;
+            }
+            if (result.MessageType != WebSocketMessageType.Text) throw new ProtocolException("binary_not_allowed");
+
+            count += result.Count;
+            if (result.EndOfMessage) return ClientMessageParser.Parse(buffer.AsSpan(0, count));
+        }
+    }
+
+    private static Task SendAsync(WebSocket socket, object message, CancellationToken cancel) =>
+        socket.SendAsync(JsonSerializer.SerializeToUtf8Bytes(message), WebSocketMessageType.Text, true, cancel);
+
+    private static async Task TrySendAsync(WebSocket socket, object message)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await SendAsync(socket, message, timeout.Token);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException) { }
+    }
+
+    private static async Task TryCloseAsync(WebSocket socket, WebSocketCloseStatus status, string? reason)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            // Full handshake, not CloseOutputAsync: aborting right after our close frame makes
+            // Windows send RST, which can discard the error message the client has not read yet.
+            await socket.CloseAsync(status, reason, timeout.Token);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException) { }
+    }
+
+    private sealed record ActiveSession(PairedDevice Device, CancellationTokenSource Cancel);
+
+    /// <summary>Per-socket state, so cleanup sees the session even when RunAsync throws.</summary>
+    private sealed class Connection
+    {
+        public ActiveSession? Session { get; set; }
+    }
+}

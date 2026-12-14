@@ -1,0 +1,28 @@
+name: PCLink
+options:
+  bundleIdPrefix: com.pclink
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  PCLink:
+    type: application
+    platform: iOS
+    sources: [PCLink]
+    scheme: {}
+    info:
+      path: PCLink/Info.plist
+      properties:
+        CFBundleDisplayName: PCLink
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # The server speaks ws:// to a Tailscale IP or MagicDNS name. WireGuard already
+        # encrypts that link, so plain WebSocket is allowed (docs/ARCHITECTURE.md 4.1).
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.pclink.app
+        SWIFT_VERSION: "5.0"
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"

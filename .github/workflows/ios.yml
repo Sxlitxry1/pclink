@@ -1,0 +1,38 @@
+name: iOS build
+
+# Builds an unsigned .ipa. Sideloadly signs it with your Apple ID when installing.
+on:
+  push:
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build
+        working-directory: ios
+        run: |
+          xcodebuild -project PCLink.xcodeproj -scheme PCLink -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+
+      - name: Package .ipa
+        working-directory: ios
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/PCLink.app Payload/
+          zip -qry PCLink.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PCLink-ipa
+          path: ios/PCLink.ipa
