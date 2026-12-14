@@ -188,12 +188,13 @@ One active session. A new authenticated hello replaces the old session.
 | P→S | `mouse.scroll` | `dx`, `dy` (int, wheel units) | Clamp ±2400. |
 | P→S | `key` | `vk` (int), `down` (bool) | VK from an allowlist. Modifiers are just keys. |
 | P→S | `text` | `s` (string, ≤256 chars) | Sent via `KEYEVENTF_UNICODE`; layout-independent. |
-| P→S | `media` | `action` (`playpause`/`next`/`prev`/`stop`) | GSMTC, fallback VK_MEDIA_*. |
+| P→S | `media` | `action` (`playpause`/`next`/`prev`) | Current GSMTC session. |
+| P→S | `media.seek` | `positionMs` (0 to 24 h) | Absolute, from track start. The phone computes ±10 s and fine ±1/±5 s from its extrapolated position. Works only where the app allows seeking (`canSeek`). |
 | P→S | `pcvolume` | `action` (`up`/`down`/`mute`) or `level` (0–1) | Windows master volume. |
 | P→S | `power` | `action` (`lock`/`sleep`/`restart`/`shutdown`), `confirm` (bool) | Destructive ones need `confirm:true`; phone UI asks first. |
 | P→S | `audio.config` | bitrate/channels/frameMs/fec | Validated against fixed ranges. |
 | S→P | `audio.state` | `streaming`, `bitrate`, `silent` | |
-| S→P | `media.now` | `title`, `artist`, `playing` | Phase 5. |
+| S→P | `media.state` | `available`, `app`, `title`, `artist`, `playing`, `positionMs`, `durationMs`, `canPlayPause`, `canNext`, `canPrev`, `canSeek` | Sent on change, every 1 s while playing, and right after a media command. The phone extrapolates position between updates. |
 
 Safety rules on the server:
 
@@ -340,6 +341,7 @@ Each milestone ends with a working, tested result.
 - 2026-12-14: PC output device (headphones) keeps playing while streaming.
 - 2026-12-14: iOS build = GitHub Actions macOS runner, unsigned .ipa, installed via Sideloadly.
 - 2026-12-14: Phase 1d: iPhone ↔ PC path is `direct` over Tailscale (no DERP relay).
+- 2026-12-14: Media transport (play/pause, track skip, ±10 s, fine ±1/±5 s, timeline scrub) pulled forward from Phase 5 at user request. PC volume, now-playing on the lock screen, and VK_MEDIA fallback remain in Phase 5.
 - 2026-12-14: No Opus FEC (CELT-only mode has none); PLC only, redundancy deferred to Phase 7.
 
 ---

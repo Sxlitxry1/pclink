@@ -14,6 +14,8 @@ public class ClientMessageParserTests
         var id = Guid.NewGuid().ToString();
         Assert.Equal(new Hello(1, id, "tok"), Parse($$"""{"t":"hello","v":1,"deviceId":"{{id}}","token":"tok"}"""));
         Assert.Equal(new Ping(7, 99), Parse("""{"t":"ping","id":7,"ts":99}"""));
+        Assert.Equal(new MediaCommand(MediaAction.Previous), Parse("""{"t":"media","action":"prev"}"""));
+        Assert.Equal(new MediaSeek(90_500), Parse("""{"t":"media.seek","positionMs":90500}"""));
     }
 
     [Theory]
@@ -24,6 +26,8 @@ public class ClientMessageParserTests
     [InlineData("""{"t":"pair","code":"123456","deviceName":"  "}""", "invalid_deviceName")]
     [InlineData("""{"t":"hello","v":1,"deviceId":"nope","token":"x"}""", "invalid_deviceId")]
     [InlineData("""{"t":"ping","id":"1","ts":0}""", "missing_id")]
+    [InlineData("""{"t":"media","action":"shutdown"}""", "invalid_action")]
+    [InlineData("""{"t":"media.seek","positionMs":-1}""", "invalid_positionMs")]
     public void RejectsInvalidMessages(string json, string error)
     {
         var ex = Assert.Throws<ProtocolException>(() => Parse(json));

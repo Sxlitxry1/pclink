@@ -27,7 +27,7 @@ enum ControlError: LocalizedError {
 }
 
 /// One message from the PC. Fields are optional because each message type uses a subset.
-struct ServerMessage: Decodable {
+struct ServerMessage: Decodable, Sendable {
     let t: String
     let code: String?
     let deviceId: String?
@@ -38,9 +38,15 @@ struct ServerMessage: Decodable {
     let udpPort: UInt16?
     let audio: AudioConfig?
 
-    struct AudioConfig: Decodable {
+    struct AudioConfig: Decodable, Sendable {
         let bitrate: Int
     }
+}
+
+/// A received message: its common fields, plus the raw JSON for type-specific decoding.
+struct Incoming: Sendable {
+    let header: ServerMessage
+    let data: Data
 }
 
 /// The control WebSocket (docs/ARCHITECTURE.md 4.1). URLSessionWebSocketTask is thread-safe.
@@ -70,8 +76,8 @@ final class ControlSocket: @unchecked Sendable {
     }
 
     /// Waits for the next message. On timeout the socket is closed, since a receive cannot be cancelled.
-    func receive(timeout seconds: Double) async throws -> ServerMessage {
-        try await withThrowingTaskGroup(of: ServerMessage.self) { group in
+    func receive(timeout seconds: Double) async throws -> Incoming {
+        try await withThrowingTaskGroup(of: Incoming.self) { group in
             group.addTask { try await self.receiveOne() }
             group.addTask {
                 try await Task.sleep(for: .seconds(seconds))
@@ -88,7 +94,7 @@ final class ControlSocket: @unchecked Sendable {
         task.cancel(with: .normalClosure, reason: nil)
     }
 
-    private func receiveOne() async throws -> ServerMessage {
+    private func receiveOne() async throws -> Incoming {
         let data: Data
         switch try await task.receive() {
         case .string(let text): data = Data(text.utf8)
@@ -97,6 +103,6 @@ final class ControlSocket: @unchecked Sendable {
         }
         let message = try JSONDecoder().decode(ServerMessage.self, from: data)
         if message.t == "error" { throw ControlError.server(message.code ?? "error") }
-        return message
+        return Incoming(header: message, data: data)
     }
 }

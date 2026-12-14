@@ -5,7 +5,12 @@ struct RootView: View {
 
     var body: some View {
         if let credentials = connection.credentials {
-            HomeView(credentials: credentials)
+            TabView {
+                HomeView(credentials: credentials)
+                    .tabItem { Label("PC", systemImage: "desktopcomputer") }
+                MediaView()
+                    .tabItem { Label("Media", systemImage: "playpause") }
+            }
         } else {
             PairingView()
         }

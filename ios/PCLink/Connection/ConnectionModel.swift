@@ -18,16 +18,29 @@ final class ConnectionModel: ObservableObject {
     @Published private(set) var rttMs: Double?
 
     let audio = AudioModel()
+    let media = MediaModel()
 
     private var loop: Task<Void, Never>?
     private var socket: ControlSocket?
     private var backoff: Double = 1
+    private let clock = ContinuousClock()
+    private var pingsInFlight: [Int64: ContinuousClock.Instant] = [:]
+
+    init() {
+        media.send = { [weak self] message in self?.send(message) }
+    }
+
+    /// Sends a command on the live session; dropped when disconnected.
+    func send(_ message: [String: Any]) {
+        guard let socket, status == .connected else { return }
+        Task { try? await socket.send(message) }
+    }
 
     func pair(host: String, code: String) async throws {
         let socket = try ControlSocket(host: host)
         defer { socket.close() }
         try await socket.send(["t": "pair", "code": code, "deviceName": UIDevice.current.name])
-        let reply = try await socket.receive(timeout: 10)
+        let reply = try await socket.receive(timeout: 10).header
         guard reply.t == "paired", let deviceId = reply.deviceId, let token = reply.token else {
             throw ControlError.unexpected(reply.t)
         }
@@ -88,7 +101,7 @@ final class ConnectionModel: ObservableObject {
         defer { socket.close() }
 
         try await socket.send(["t": "hello", "v": 1, "deviceId": credentials.deviceId, "token": credentials.token])
-        let welcome = try await socket.receive(timeout: 5)
+        let welcome = try await socket.receive(timeout: 5).header
         guard welcome.t == "welcome",
               let key = welcome.sessionKey.flatMap({ Data(base64Encoded: $0) }),
               let udpPort = welcome.udpPort,
@@ -98,19 +111,52 @@ final class ConnectionModel: ObservableObject {
         status = .connected
         backoff = 1
         audio.attach(AudioEndpoint(host: host, port: udpPort, sessionKey: key, bitrate: welcome.audio?.bitrate ?? 0))
-        defer { audio.detach() }
+        defer {
+            audio.detach()
+            media.clear()
+        }
 
-        let clock = ContinuousClock()
+        // The PC also sends messages unprompted (media.state), so sending pings and
+        // receiving run side by side. Either failing ends the session.
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { try await self.sendPings(socket) }
+            group.addTask { try await self.receiveMessages(socket) }
+            do {
+                _ = try await group.next()
+            } catch {
+                socket.close() // unblocks the other loop's pending receive
+                throw error
+            }
+        }
+    }
+
+    private func sendPings(_ socket: ControlSocket) async throws {
         var id: Int64 = 0
-        while !Task.isCancelled {
+        pingsInFlight = [:]
+        while true {
             id += 1
-            let sent = clock.now
+            pingsInFlight = pingsInFlight.filter { $0.key > id - 10 }
+            pingsInFlight[id] = clock.now
             try await socket.send(["t": "ping", "id": id, "ts": Int64(Date().timeIntervalSince1970 * 1000)])
-            let pong = try await socket.receive(timeout: 5)
-            guard pong.t == "pong", pong.id == id else { throw ControlError.unexpected(pong.t) }
-            let elapsed = (clock.now - sent).components
-            rttMs = Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
             try await Task.sleep(for: .seconds(1))
+        }
+    }
+
+    /// Times out after 5 s of silence; the PC sends a pong every second.
+    private func receiveMessages(_ socket: ControlSocket) async throws {
+        while true {
+            let incoming = try await socket.receive(timeout: 5)
+            switch incoming.header.t {
+            case "pong":
+                if let id = incoming.header.id, let sent = pingsInFlight.removeValue(forKey: id) {
+                    let elapsed = (clock.now - sent).components
+                    rttMs = Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
+                }
+            case "media.state":
+                media.update(try JSONDecoder().decode(MediaState.self, from: incoming.data))
+            default:
+                break // newer PC versions may send types this app does not know yet
+            }
         }
     }
 }

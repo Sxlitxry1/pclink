@@ -3,6 +3,7 @@ using System.Net;
 using PCLink.Server.Audio;
 using PCLink.Server.Config;
 using PCLink.Server.Control;
+using PCLink.Server.Media;
 using PCLink.Server.Net;
 
 namespace PCLink.Server.UI;
@@ -32,7 +33,7 @@ internal sealed class TrayApp : ApplicationContext
     public TrayApp()
     {
         _ui.CreateControl(); // handle for marshalling server events onto the UI thread
-        _server = new ControlServer(_settings, _devices, _pairing);
+        _server = new ControlServer(_settings, _devices, _pairing, new MediaController());
         _audio = new AudioStreamer(new LoopbackSource(), _settings.AudioBitrate);
         _server.SessionChanged += session =>
         {

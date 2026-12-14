@@ -11,6 +11,13 @@ public sealed record Hello(int Version, string DeviceId, string Token) : ClientM
 
 public sealed record Ping(long Id, long Ts) : ClientMessage;
 
+public enum MediaAction { PlayPause, Next, Previous }
+
+public sealed record MediaCommand(MediaAction Action) : ClientMessage;
+
+/// <summary>Seek to a position from the start of the current track.</summary>
+public sealed record MediaSeek(long PositionMs) : ClientMessage;
+
 public sealed class ProtocolException(string message) : Exception(message);
 
 public static class ClientMessageParser
@@ -42,6 +49,14 @@ public static class ClientMessageParser
                     GetDeviceId(root),
                     GetString(root, "token", 64)),
                 "ping" => new Ping(GetLong(root, "id"), GetLong(root, "ts")),
+                "media" => new MediaCommand(GetString(root, "action", 16) switch
+                {
+                    "playpause" => MediaAction.PlayPause,
+                    "next" => MediaAction.Next,
+                    "prev" => MediaAction.Previous,
+                    _ => throw new ProtocolException("invalid_action"),
+                }),
+                "media.seek" => ParseSeek(root),
                 _ => throw new ProtocolException("unknown_type"),
             };
         }
@@ -55,6 +70,13 @@ public static class ClientMessageParser
         var name = GetString(root, "deviceName", 64).Trim();
         if (name.Length == 0) throw new ProtocolException("invalid_deviceName");
         return new PairRequest(code, name);
+    }
+
+    private static MediaSeek ParseSeek(JsonElement root)
+    {
+        var position = GetLong(root, "positionMs");
+        if (position < 0 || position > TimeSpan.FromDays(1).TotalMilliseconds) throw new ProtocolException("invalid_positionMs");
+        return new MediaSeek(position);
     }
 
     private static string GetDeviceId(JsonElement root)

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
@@ -8,6 +9,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using PCLink.Server.Audio;
 using PCLink.Server.Config;
+using PCLink.Server.Media;
 
 namespace PCLink.Server.Control;
 
@@ -18,7 +20,8 @@ public sealed record SessionInfo(PairedDevice Device, byte[] AudioKey);
 /// WebSocket control endpoint at /v1/control. One authenticated session at a time;
 /// a newer authenticated session replaces the older one.
 /// </summary>
-public sealed class ControlServer(Settings settings, DeviceStore devices, PairingWindow pairing) : IAsyncDisposable
+public sealed class ControlServer(Settings settings, DeviceStore devices, PairingWindow pairing, MediaController? media = null)
+    : IAsyncDisposable
 {
     private const int MaxMessageBytes = 4096;
     private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(10);
@@ -86,6 +89,7 @@ public sealed class ControlServer(Settings settings, DeviceStore devices, Pairin
         }
         catch (ProtocolException ex)
         {
+            await StopMediaPushAsync(cancel, connection); // the error reply must not overlap a push
             await TrySendAsync(socket, new { t = "error", code = ex.Message });
             await TryCloseAsync(socket, WebSocketCloseStatus.PolicyViolation, ex.Message);
         }
@@ -95,6 +99,7 @@ public sealed class ControlServer(Settings settings, DeviceStore devices, Pairin
         }
         finally
         {
+            await StopMediaPushAsync(cancel, connection);
             socket.Abort();
             EndSession(connection.Session);
         }
@@ -115,7 +120,7 @@ public sealed class ControlServer(Settings settings, DeviceStore devices, Pairin
                 case PairRequest pair when session is null:
                     if (!pairing.TryConsume(pair.Code)) throw new ProtocolException("pairing_failed");
                     var (device, token) = devices.Add(pair.DeviceName);
-                    await SendAsync(socket, new { t = "paired", deviceId = device.DeviceId, token, pcName = settings.PcName }, cancel.Token);
+                    await connection.SendAsync(socket, new { t = "paired", deviceId = device.DeviceId, token, pcName = settings.PcName }, cancel.Token);
                     break;
 
                 case Hello hello when session is null:
@@ -123,7 +128,7 @@ public sealed class ControlServer(Settings settings, DeviceStore devices, Pairin
                     var verified = devices.Verify(hello.DeviceId, hello.Token) ?? throw new ProtocolException("unauthorized");
                     var started = BeginSession(verified, cancel);
                     connection.Session = started;
-                    await SendAsync(socket, new
+                    await connection.SendAsync(socket, new
                     {
                         t = "welcome",
                         v = ClientMessageParser.ProtocolVersion,
@@ -132,16 +137,100 @@ public sealed class ControlServer(Settings settings, DeviceStore devices, Pairin
                         udpPort = settings.AudioPort,
                         audio = new { bitrate = settings.AudioBitrate, channels = AudioProtocol.Channels, frameMs = 10 },
                     }, cancel.Token);
+                    if (media is not null) connection.MediaPush = PushMediaAsync(socket, connection, cancel.Token);
                     break;
 
                 case Ping ping when session is not null:
-                    await SendAsync(socket, new { t = "pong", id = ping.Id, ts = ping.Ts }, cancel.Token);
+                    await connection.SendAsync(socket, new { t = "pong", id = ping.Id, ts = ping.Ts }, cancel.Token);
+                    break;
+
+                case MediaCommand command when session is not null:
+                    await RunMediaAsync(connection, m => command.Action switch
+                    {
+                        MediaAction.PlayPause => m.PlayPauseAsync(),
+                        MediaAction.Next => m.NextAsync(),
+                        _ => m.PreviousAsync(),
+                    });
+                    break;
+
+                case MediaSeek seek when session is not null:
+                    await RunMediaAsync(connection, m => m.SeekAsync(seek.PositionMs));
                     break;
 
                 default:
                     // Includes any command before hello: nothing runs without an authenticated session.
                     throw new ProtocolException(session is null ? "unauthorized" : "unexpected_message");
             }
+        }
+    }
+
+    private static async Task StopMediaPushAsync(CancellationTokenSource cancel, Connection connection)
+    {
+        cancel.Cancel();
+        if (connection.MediaPush is { } push) await push;
+    }
+
+    /// <summary>Media failures (no session, app refused) never end the control session.</summary>
+    private async Task RunMediaAsync(Connection connection, Func<MediaController, Task> command)
+    {
+        if (media is null) return;
+        try
+        {
+            await command(media);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"Media command failed: {ex.Message}");
+        }
+        connection.KickMediaPush();
+    }
+
+    /// <summary>
+    /// Sends media.state when it changes, and every second while playing so the phone's
+    /// timeline stays in step. A media command triggers an immediate update.
+    /// </summary>
+    private async Task PushMediaAsync(WebSocket socket, Connection connection, CancellationToken cancel)
+    {
+        MediaState? last = null;
+        try
+        {
+            while (!cancel.IsCancellationRequested)
+            {
+                MediaState state;
+                try
+                {
+                    state = await media!.GetStateAsync();
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    state = MediaState.None;
+                }
+
+                if (state != last || state.Playing)
+                {
+                    await connection.SendAsync(socket, new
+                    {
+                        t = "media.state",
+                        available = state.Available,
+                        app = state.App,
+                        title = state.Title,
+                        artist = state.Artist,
+                        playing = state.Playing,
+                        positionMs = state.PositionMs,
+                        durationMs = state.DurationMs,
+                        canPlayPause = state.CanPlayPause,
+                        canNext = state.CanNext,
+                        canPrev = state.CanPrevious,
+                        canSeek = state.CanSeek,
+                    }, cancel);
+                    last = state;
+                }
+                await connection.WaitForKickAsync(TimeSpan.FromSeconds(1), cancel);
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or ObjectDisposedException)
+        {
+            // Session ended.
         }
     }
 
@@ -192,7 +281,7 @@ public sealed class ControlServer(Settings settings, DeviceStore devices, Pairin
         }
     }
 
-    private static Task SendAsync(WebSocket socket, object message, CancellationToken cancel) =>
+    internal static Task SendAsync(WebSocket socket, object message, CancellationToken cancel) =>
         socket.SendAsync(JsonSerializer.SerializeToUtf8Bytes(message), WebSocketMessageType.Text, true, cancel);
 
     private static async Task TrySendAsync(WebSocket socket, object message)
@@ -222,6 +311,35 @@ public sealed class ControlServer(Settings settings, DeviceStore devices, Pairin
     /// <summary>Per-socket state, so cleanup sees the session even when RunAsync throws.</summary>
     private sealed class Connection
     {
+        private readonly SemaphoreSlim _sendLock = new(1, 1);
+        private readonly SemaphoreSlim _kick = new(0, 1);
+
         public ActiveSession? Session { get; set; }
+
+        public Task? MediaPush { get; set; }
+
+        /// <summary>A WebSocket allows one send at a time; replies and media pushes share it.</summary>
+        public async Task SendAsync(WebSocket socket, object message, CancellationToken cancel)
+        {
+            await _sendLock.WaitAsync(cancel);
+            try
+            {
+                await ControlServer.SendAsync(socket, message, cancel);
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
+        }
+
+        public void KickMediaPush()
+        {
+            if (_kick.CurrentCount == 0)
+            {
+                try { _kick.Release(); } catch (SemaphoreFullException) { }
+            }
+        }
+
+        public Task WaitForKickAsync(TimeSpan timeout, CancellationToken cancel) => _kick.WaitAsync(timeout, cancel);
     }
 }
