@@ -1,18 +1,24 @@
 using System.Net;
 using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
+using PCLink.Server.Audio;
+using PCLink.Server.Config;
 
 namespace PCLink.Server.Control;
+
+/// <summary>An authenticated session. AudioKey authorizes the phone's UDP audio subscribe.</summary>
+public sealed record SessionInfo(PairedDevice Device, byte[] AudioKey);
 
 /// <summary>
 /// WebSocket control endpoint at /v1/control. One authenticated session at a time;
 /// a newer authenticated session replaces the older one.
 /// </summary>
-public sealed class ControlServer(string pcName, DeviceStore devices, PairingWindow pairing) : IAsyncDisposable
+public sealed class ControlServer(Settings settings, DeviceStore devices, PairingWindow pairing) : IAsyncDisposable
 {
     private const int MaxMessageBytes = 4096;
     private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(10);
@@ -21,8 +27,8 @@ public sealed class ControlServer(string pcName, DeviceStore devices, PairingWin
     private WebApplication? _app;
     private ActiveSession? _active;
 
-    /// <summary>Raised with the connected device, or null when the session ends. Raised on a thread-pool thread.</summary>
-    public event Action<PairedDevice?>? SessionChanged;
+    /// <summary>Raised with the new session, or null when it ends. Raised on a thread-pool thread.</summary>
+    public event Action<SessionInfo?>? SessionChanged;
 
     public IPEndPoint? Endpoint { get; private set; }
 
@@ -59,7 +65,7 @@ public sealed class ControlServer(string pcName, DeviceStore devices, PairingWin
     {
         lock (_lock)
         {
-            if (_active?.Device.DeviceId == device.DeviceId) _active.Cancel.Cancel();
+            if (_active?.Info.Device.DeviceId == device.DeviceId) _active.Cancel.Cancel();
         }
     }
 
@@ -109,14 +115,23 @@ public sealed class ControlServer(string pcName, DeviceStore devices, PairingWin
                 case PairRequest pair when session is null:
                     if (!pairing.TryConsume(pair.Code)) throw new ProtocolException("pairing_failed");
                     var (device, token) = devices.Add(pair.DeviceName);
-                    await SendAsync(socket, new { t = "paired", deviceId = device.DeviceId, token, pcName }, cancel.Token);
+                    await SendAsync(socket, new { t = "paired", deviceId = device.DeviceId, token, pcName = settings.PcName }, cancel.Token);
                     break;
 
                 case Hello hello when session is null:
                     if (hello.Version != ClientMessageParser.ProtocolVersion) throw new ProtocolException("unsupported_version");
                     var verified = devices.Verify(hello.DeviceId, hello.Token) ?? throw new ProtocolException("unauthorized");
-                    connection.Session = BeginSession(verified, cancel);
-                    await SendAsync(socket, new { t = "welcome", v = ClientMessageParser.ProtocolVersion, pcName }, cancel.Token);
+                    var started = BeginSession(verified, cancel);
+                    connection.Session = started;
+                    await SendAsync(socket, new
+                    {
+                        t = "welcome",
+                        v = ClientMessageParser.ProtocolVersion,
+                        pcName = settings.PcName,
+                        sessionKey = Convert.ToBase64String(started.Info.AudioKey),
+                        udpPort = settings.AudioPort,
+                        audio = new { bitrate = settings.AudioBitrate, channels = AudioProtocol.Channels, frameMs = 10 },
+                    }, cancel.Token);
                     break;
 
                 case Ping ping when session is not null:
@@ -132,13 +147,14 @@ public sealed class ControlServer(string pcName, DeviceStore devices, PairingWin
 
     private ActiveSession BeginSession(PairedDevice device, CancellationTokenSource cancel)
     {
-        var session = new ActiveSession(device, cancel);
+        var info = new SessionInfo(device, RandomNumberGenerator.GetBytes(AudioProtocol.SessionKeyLength));
+        var session = new ActiveSession(info, cancel);
         lock (_lock)
         {
             _active?.Cancel.Cancel();
             _active = session;
         }
-        SessionChanged?.Invoke(device);
+        SessionChanged?.Invoke(info);
         return session;
     }
 
@@ -201,7 +217,7 @@ public sealed class ControlServer(string pcName, DeviceStore devices, PairingWin
         catch (Exception ex) when (ex is OperationCanceledException or WebSocketException) { }
     }
 
-    private sealed record ActiveSession(PairedDevice Device, CancellationTokenSource Cancel);
+    private sealed record ActiveSession(SessionInfo Info, CancellationTokenSource Cancel);
 
     /// <summary>Per-socket state, so cleanup sees the session even when RunAsync throws.</summary>
     private sealed class Connection

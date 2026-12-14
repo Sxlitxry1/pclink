@@ -2,6 +2,7 @@ import SwiftUI
 
 struct HomeView: View {
     @EnvironmentObject private var connection: ConnectionModel
+    @EnvironmentObject private var audio: AudioModel
     @State private var confirmForget = false
     let credentials: Credentials
 
@@ -28,6 +29,27 @@ struct HomeView: View {
                         isActive ? connection.disconnect() : connection.connect()
                     }
                 }
+                Section("Audio") {
+                    Toggle("Stream PC audio", isOn: $audio.enabled)
+                    HStack(spacing: 12) {
+                        Button {
+                            audio.muted.toggle()
+                        } label: {
+                            Image(systemName: audio.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .frame(width: 28)
+                        }
+                        .buttonStyle(.borderless)
+                        Slider(value: $audio.volume, in: 0...1)
+                    }
+                    .disabled(!audio.enabled)
+                    LabeledContent("Latency") { stat(latencyText) }
+                    LabeledContent("Buffer") { stat(bufferText) }
+                    LabeledContent("Packet loss") { stat(audio.stats.playing ? String(format: "%.1f %%", audio.lossPercent) : "\u{2014}") }
+                    LabeledContent("Bitrate") { stat(audio.bitrate.map { "\($0 / 1000) kbps" } ?? "\u{2014}") }
+                    if let error = audio.error {
+                        Text(error).font(.footnote).foregroundStyle(.red)
+                    }
+                }
                 Section {
                     Button("Forget this PC", role: .destructive) { confirmForget = true }
                 }
@@ -40,6 +62,22 @@ struct HomeView: View {
             }
         }
         .onAppear { connection.connect() }
+    }
+
+    private func stat(_ text: String) -> some View {
+        Text(text).monospacedDigit().foregroundStyle(.secondary)
+    }
+
+    /// Network one-way (RTT/2) + jitter buffer + Opus frame and lookahead + phone output path.
+    private var latencyText: String {
+        guard audio.stats.playing, let rtt = connection.rttMs else { return "\u{2014}" }
+        let ms = rtt / 2 + Double(audio.stats.depthMs) + 12.5 + audio.outputLatencyMs
+        return String(format: "~%.0f ms", ms)
+    }
+
+    private var bufferText: String {
+        guard audio.stats.playing else { return audio.enabled ? "Waiting\u{2026}" : "Off" }
+        return "\(audio.stats.depthMs) ms (target \(audio.stats.targetMs))"
     }
 
     private var isActive: Bool {

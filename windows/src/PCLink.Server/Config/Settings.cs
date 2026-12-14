@@ -9,6 +9,11 @@ public sealed class Settings
 
     public int ControlPort { get; set; } = 47800;
 
+    public int AudioPort { get; set; } = 47801;
+
+    /// <summary>Opus bitrate in bits/s, clamped to 32,000–256,000.</summary>
+    public int AudioBitrate { get; set; } = 128_000;
+
     public string PcName { get; set; } = Environment.MachineName;
 
     public static string FilePath => Path.Combine(AppData.Directory, "settings.json");

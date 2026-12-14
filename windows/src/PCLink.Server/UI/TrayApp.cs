@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using PCLink.Server.Audio;
 using PCLink.Server.Config;
 using PCLink.Server.Control;
 using PCLink.Server.Net;
@@ -15,6 +16,9 @@ internal sealed class TrayApp : ApplicationContext
     private readonly DeviceStore _devices = new(DeviceStore.DefaultPath);
     private readonly PairingWindow _pairing = new(TimeProvider.System);
     private readonly ControlServer _server;
+    private readonly AudioStreamer _audio;
+    private bool _audioStarted;
+    private bool _streaming;
     private readonly NotifyIcon _icon;
     private readonly ToolStripMenuItem _status = new() { Enabled = false };
     private readonly ToolStripMenuItem _devicesMenu = new("Paired devices");
@@ -28,11 +32,21 @@ internal sealed class TrayApp : ApplicationContext
     public TrayApp()
     {
         _ui.CreateControl(); // handle for marshalling server events onto the UI thread
-        _server = new ControlServer(_settings.PcName, _devices, _pairing);
-        _server.SessionChanged += device => _ui.BeginInvoke(() =>
+        _server = new ControlServer(_settings, _devices, _pairing);
+        _audio = new AudioStreamer(new LoopbackSource(), _settings.AudioBitrate);
+        _server.SessionChanged += session =>
         {
-            _connected = device;
-            _disconnect.Enabled = device is not null;
+            _audio.SetSession(session?.AudioKey);
+            _ui.BeginInvoke(() =>
+            {
+                _connected = session?.Device;
+                _disconnect.Enabled = session is not null;
+                UpdateStatus();
+            });
+        };
+        _audio.StreamingChanged += streaming => _ui.BeginInvoke(() =>
+        {
+            _streaming = streaming;
             UpdateStatus();
         });
 
@@ -70,6 +84,11 @@ internal sealed class TrayApp : ApplicationContext
 
         try
         {
+            if (!_audioStarted)
+            {
+                _audio.Start(address, _settings.AudioPort);
+                _audioStarted = true;
+            }
             await _server.StartAsync(address, _settings.ControlPort);
             _listenText = $"Listening on {address}:{_settings.ControlPort}";
         }
@@ -89,7 +108,8 @@ internal sealed class TrayApp : ApplicationContext
     private void UpdateStatus()
     {
         var session = _connected is null ? "No device connected" : $"Connected: {_connected.Name}";
-        _status.Text = $"{_listenText}\n{session}";
+        var audio = _streaming ? "Streaming audio" : "Audio idle";
+        _status.Text = $"{_listenText}\n{session}\n{audio}";
         // NotifyIcon tooltip is limited to 127 characters.
         var tip = $"PCLink — {session}";
         _icon.Text = tip.Length > 127 ? tip[..127] : tip;
@@ -137,6 +157,7 @@ internal sealed class TrayApp : ApplicationContext
         _icon.Visible = false;
         _icon.Dispose();
         _server.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        _audio.Dispose();
         base.ExitThreadCore();
     }
 }

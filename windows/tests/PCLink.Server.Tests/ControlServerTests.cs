@@ -4,6 +4,7 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using PCLink.Server.Config;
 using PCLink.Server.Control;
 
 namespace PCLink.Server.Tests;
@@ -20,7 +21,7 @@ public sealed class ControlServerTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _devices = new DeviceStore(_path);
-        _server = new ControlServer("TestPC", _devices, _pairing);
+        _server = new ControlServer(new Settings { PcName = "TestPC" }, _devices, _pairing);
         var port = FreePort();
         await _server.StartAsync(IPAddress.Loopback, port);
         _uri = new Uri($"ws://127.0.0.1:{port}/v1/control");
@@ -42,7 +43,10 @@ public sealed class ControlServerTests : IAsyncLifetime
         Assert.Equal("paired", (string?)paired!["t"]);
 
         await SendAsync(ws, new { t = "hello", v = 1, deviceId = (string?)paired["deviceId"], token = (string?)paired["token"] });
-        Assert.Equal("welcome", (string?)(await ReceiveAsync(ws))!["t"]);
+        var welcome = await ReceiveAsync(ws);
+        Assert.Equal("welcome", (string?)welcome!["t"]);
+        Assert.Equal(16, Convert.FromBase64String((string)welcome["sessionKey"]!).Length);
+        Assert.Equal(47801, (int)welcome["udpPort"]!);
 
         await SendAsync(ws, new { t = "ping", id = 3, ts = 42 });
         var pong = await ReceiveAsync(ws);

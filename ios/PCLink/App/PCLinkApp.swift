@@ -8,6 +8,7 @@ struct PCLinkApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(connection)
+                .environmentObject(connection.audio)
                 .preferredColorScheme(.dark)
         }
     }

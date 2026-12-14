@@ -17,6 +17,8 @@ final class ConnectionModel: ObservableObject {
     @Published private(set) var status: Status = .disconnected
     @Published private(set) var rttMs: Double?
 
+    let audio = AudioModel()
+
     private var loop: Task<Void, Never>?
     private var socket: ControlSocket?
     private var backoff: Double = 1
@@ -87,9 +89,16 @@ final class ConnectionModel: ObservableObject {
 
         try await socket.send(["t": "hello", "v": 1, "deviceId": credentials.deviceId, "token": credentials.token])
         let welcome = try await socket.receive(timeout: 5)
-        guard welcome.t == "welcome" else { throw ControlError.unexpected(welcome.t) }
+        guard welcome.t == "welcome",
+              let key = welcome.sessionKey.flatMap({ Data(base64Encoded: $0) }),
+              let udpPort = welcome.udpPort,
+              let host = try ControlSocket.url(host: credentials.host).host else {
+            throw ControlError.unexpected(welcome.t)
+        }
         status = .connected
         backoff = 1
+        audio.attach(AudioEndpoint(host: host, port: udpPort, sessionKey: key, bitrate: welcome.audio?.bitrate ?? 0))
+        defer { audio.detach() }
 
         let clock = ContinuousClock()
         var id: Int64 = 0

@@ -3,7 +3,7 @@
 Working name: PCLink. Windows server + iOS client. The iPhone is a wireless speaker and
 remote control for the PC. No screen streaming.
 
-Status: design approved. Phase 1a/1b (Windows server) done. 1c (iOS skeleton: pair, connect, reconnect, RTT) built in CI. Next: 1d real-network test, then Phase 2 audio.
+Status: design approved. Phase 1 done. Phase 2 (audio) implemented: server capture/encode/UDP tested on this PC; iOS playback builds in CI, awaiting on-device test.
 
 ---
 
@@ -35,17 +35,20 @@ Audio latency will be noticeable against video on the PC monitor. Expected budge
 
 Fine for music, calls, Discord. Visible lip-sync drift for video and games (>~45 ms is
 detectable). Nothing in the stack removes network one-way delay. Starlink also has
-periodic loss bursts during satellite handovers; Opus in-band FEC + packet loss
-concealment (PLC) cover short gaps.
+periodic loss bursts during satellite handovers; Opus packet loss concealment (PLC)
+covers short gaps. Opus in-band FEC does not help here: it exists only in SILK/hybrid
+modes, and the low-delay mode used for music is CELT-only. If measured loss is high,
+add app-level redundancy (each packet also carries the previous frame) in Phase 7.
 
 ### 1.3 Other technical notes
 
 - **Opus sample rate.** Opus runs internally at 48 kHz. A configurable "sample rate" adds
   nothing useful. Configurable: bitrate, channels (mono/stereo), frame size (10/20 ms),
-  FEC on/off, jitter-buffer target/max. If the Windows mix format is 44.1 kHz, the server
+  jitter-buffer target/max. If the Windows mix format is 44.1 kHz, the server
   resamples to 48 kHz.
 - **Loopback silence.** WASAPI loopback delivers no packets while nothing plays. The server
-  must fill silence (or use Opus DTX) so the phone's playback clock keeps running.
+  renders a silent stream to the same device while streaming, so loopback runs at a steady
+  100 frames/s and the phone's buffer never drains.
 - **Default device change.** If the Windows default output device changes, loopback must
   re-open on the new device.
 - **PC output keeps playing.** Loopback captures what goes to the output device. The PC
@@ -80,8 +83,8 @@ concealment (PLC) cover short gaps.
 | Component | Proposed | Decision | Reason |
 |-----------|----------|----------|--------|
 | Windows app | C# / .NET | **.NET 10 (LTS), WinForms tray app** | WinForms `NotifyIcon` is the lightest tray option. Settings window is small. |
-| Audio capture | WASAPI loopback | **Keep**, via NAudio `WasapiLoopbackCapture` | Mature wrapper. Also gives `MMDevice` endpoint volume for PC master volume. |
-| Codec | Opus | **Keep** | Server: Concentus (managed Opus, no native DLL; 48 kHz stereo at 10 ms is trivial CPU). iOS: libopus via Swift package. |
+| Audio capture | WASAPI loopback | **Keep**, via NAudio 3.3 `WasapiRecorder` (loopback, 20 ms buffer, MMCSS "Pro Audio", Windows converts to 48 kHz stereo float) | Measured: 100 frames/s, gaps < 30 ms. Also gives `MMDevice` endpoint volume for PC master volume. |
+| Codec | Opus | **Keep** | Server: Concentus 2.2.3 (managed Opus, no native DLL). iOS: libopus via `alta/swift-opus` (`Copus` product, raw C API for PLC). |
 | Audio transport | WebRTC | **Replace with plain UDP over Tailscale (approved)** | See 2.1. |
 | Control channel | WebSocket | **Keep**, Kestrel on server, `URLSessionWebSocketTask` on iOS | Message framing on both sides for free. Kestrel binds a specific IP without admin rights (HttpListener needs a URL ACL). |
 | iOS app | Swift / SwiftUI | **Keep** | |
@@ -168,8 +171,8 @@ Every message: `{ "t": "<type>", ... }`. Unknown `t` closes the connection with 
 
 ```
 phone → {"t":"hello","v":1,"deviceId":"...","token":"..."}
-server→ {"t":"welcome","pcName":"...","sessionKey":"<16 bytes b64>","udpPort":47801,
-         "audio":{"bitrate":128000,"channels":2,"frameMs":10,"fec":true}}
+server→ {"t":"welcome","v":1,"pcName":"...","sessionKey":"<16 bytes b64>","udpPort":47801,
+         "audio":{"bitrate":128000,"channels":2,"frameMs":10}}
         or {"t":"error","code":"unauthorized"} + close
 ```
 
@@ -204,21 +207,18 @@ Safety rules on the server:
 
 Port 47801 on the Tailscale IP.
 
-**Phone → server, `subscribe` (every 1 s, also acts as keepalive and receiver report):**
+**Phone → server, `subscribe` (every 1 s, also the keepalive):**
 
 ```
 0  u8  magic 0x50 ('P')
 1  u8  type  0x01 subscribe
 2  u16 reserved
 4  16B sessionKey (from welcome)
-20 u32 highest seq received
-24 u16 packets lost in last interval
-26 u16 jitter ms
-28 u16 buffer depth ms
 ```
 
 The server sends audio only to the source address of a valid subscribe whose sessionKey
-matches the live session. Stops after 5 s without a subscribe.
+matches the live session. Capture starts on the first valid subscribe and stops after 5 s
+without one, or when the control session ends.
 
 **Server → phone, audio packet:**
 
@@ -231,18 +231,20 @@ matches the live session. Stops after 5 s without a subscribe.
 12 ...  Opus payload
 ```
 
-~128 kbps stereo, 10 ms frames: 100 packets/s, ~170 B each, ~150 kbps on the wire.
+~128 kbps stereo, 10 ms frames: 100 packets/s, ~170 B each, ~150 kbps on the wire
+(plus IP/UDP/WireGuard overhead).
 
 ### 4.3 Client jitter buffer
 
 - Packets keyed by seq. `AVAudioSourceNode` render callback pulls 10 ms frames.
 - Target depth adapts: start at 40 ms; raise on underrun or high jitter; lower slowly
   (over ~10 s) after stable periods; clamp to [min, max] from settings.
-- Missing packet: if the next packet is present, decode it with FEC on (recovers the lost
-  frame); else run Opus PLC.
-- Drift: PC and phone clocks differ slightly. If depth stays above target, drop one frame
-  in silence-ish passages or apply ±0.5 % time-stretch. v1: drop/duplicate a frame when
-  depth leaves the band; refine in Phase 7.
+- Missing packet with later packets present: counted as lost, Opus PLC fills the frame.
+- Buffer empty: PLC for up to 3 frames, then rebuffer with target +20 ms (underrun).
+- Packet arriving after its play time: counted late, target +10 ms.
+- Target −10 ms after 10 s without trouble; floor 20 ms, ceiling 300 ms.
+- Drift and excess depth: if depth stays above target for 1 s (or exceeds it by 100 ms),
+  drop one frame. Audible as a tiny glitch; Phase 7 may replace it with time-stretching.
 - Estimated latency shown in UI = RTT/2 + buffer depth + frame size +
   `AVAudioSession.outputLatency` + `ioBufferDuration`.
 
@@ -337,6 +339,8 @@ Each milestone ends with a working, tested result.
 - 2026-12-14: Audio transport = UDP over Tailscale, not WebRTC (section 2.1).
 - 2026-12-14: PC output device (headphones) keeps playing while streaming.
 - 2026-12-14: iOS build = GitHub Actions macOS runner, unsigned .ipa, installed via Sideloadly.
+- 2026-12-14: Phase 1d: iPhone ↔ PC path is `direct` over Tailscale (no DERP relay).
+- 2026-12-14: No Opus FEC (CELT-only mode has none); PLC only, redundancy deferred to Phase 7.
 
 ---
 
@@ -358,3 +362,12 @@ Tests: `dotnet test windows`.
 
 iPhone app: every push that touches `ios/` runs the **iOS build** GitHub Action. Download the
 `PCLink-ipa` artifact from the run, unzip it, and install `PCLink.ipa` with Sideloadly.
+
+Audio check without the phone (on the PC, after `pair`):
+
+```
+dotnet run --project windows/tools/PCLink.TestClient -- listen <pc-ip> 10 test.wav
+```
+
+Prints packets received, lost, and the largest gap between packets, and saves what it heard.
+Device-dependent tests: `dotnet test windows --filter "Category!=Device"` skips them.

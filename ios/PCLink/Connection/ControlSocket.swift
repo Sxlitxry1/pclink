@@ -34,6 +34,13 @@ struct ServerMessage: Decodable {
     let token: String?
     let pcName: String?
     let id: Int64?
+    let sessionKey: String?
+    let udpPort: UInt16?
+    let audio: AudioConfig?
+
+    struct AudioConfig: Decodable {
+        let bitrate: Int
+    }
 }
 
 /// The control WebSocket (docs/ARCHITECTURE.md 4.1). URLSessionWebSocketTask is thread-safe.

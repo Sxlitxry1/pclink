@@ -3,18 +3,27 @@ options:
   bundleIdPrefix: com.pclink
   deploymentTarget:
     iOS: "17.0"
+packages:
+  Opus:
+    url: https://github.com/alta/swift-opus
+    revision: 6f3cb6bd3ffed1fe5f06d00a962d5c191a50daf8
 targets:
   PCLink:
     type: application
     platform: iOS
     sources: [PCLink]
     scheme: {}
+    dependencies:
+      - package: Opus
+        product: Copus
     info:
       path: PCLink/Info.plist
       properties:
         CFBundleDisplayName: PCLink
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # Keeps playing PC audio with the screen locked or another app in front.
+        UIBackgroundModes: [audio]
         # The server speaks ws:// to a Tailscale IP or MagicDNS name. WireGuard already
         # encrypts that link, so plain WebSocket is allowed (docs/ARCHITECTURE.md 4.1).
         NSAppTransportSecurity:
