@@ -16,6 +16,8 @@ final class ConnectionModel: ObservableObject {
     @Published private(set) var credentials: Credentials? = Keychain.load()
     @Published private(set) var status: Status = .disconnected
     @Published private(set) var rttMs: Double?
+    /// Result of the last PC command, shown under the controls.
+    @Published private(set) var notice: String?
 
     let audio = AudioModel()
     let media = MediaModel()
@@ -28,6 +30,11 @@ final class ConnectionModel: ObservableObject {
 
     init() {
         media.send = { [weak self] message in self?.send(message) }
+    }
+
+    func closeBrowserAndLock() {
+        notice = nil
+        send(["t": "browser.closeAndLock"])
     }
 
     /// Sends a command on the live session; dropped when disconnected.
@@ -152,6 +159,11 @@ final class ConnectionModel: ObservableObject {
                     let elapsed = (clock.now - sent).components
                     rttMs = Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
                 }
+            case "browser.closed":
+                let windows = incoming.header.windows ?? 0
+                notice = windows == 0
+                    ? "No browser was open. PC locked."
+                    : "Closed \(windows) browser window\(windows == 1 ? "" : "s"). PC locked."
             case "media.state":
                 media.update(try JSONDecoder().decode(MediaState.self, from: incoming.data))
             default:

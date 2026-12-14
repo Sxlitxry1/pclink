@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
+using PCLink.Server.Apps;
 using PCLink.Server.Audio;
 using PCLink.Server.Config;
 using PCLink.Server.Media;
@@ -155,6 +156,14 @@ public sealed class ControlServer(Settings settings, DeviceStore devices, Pairin
 
                 case MediaSeek seek when session is not null:
                     await RunMediaAsync(connection, m => m.SeekAsync(seek.PositionMs));
+                    break;
+
+                case CloseBrowserAndLock when session is not null:
+                    var closed = BrowserWindows.CloseAll();
+                    await connection.SendAsync(socket, new { t = "browser.closed", windows = closed }, cancel.Token);
+                    // Browsers finish closing in the background; locking does not interrupt them.
+                    // The session, audio, and media controls keep working while locked.
+                    Workstation.Lock();
                     break;
 
                 default:

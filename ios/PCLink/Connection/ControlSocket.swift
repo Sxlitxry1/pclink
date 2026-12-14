@@ -37,6 +37,7 @@ struct ServerMessage: Decodable, Sendable {
     let sessionKey: String?
     let udpPort: UInt16?
     let audio: AudioConfig?
+    let windows: Int?
 
     struct AudioConfig: Decodable, Sendable {
         let bitrate: Int

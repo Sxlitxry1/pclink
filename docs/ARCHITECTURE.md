@@ -191,6 +191,7 @@ One active session. A new authenticated hello replaces the old session.
 | P→S | `media` | `action` (`playpause`/`next`/`prev`) | Current GSMTC session. |
 | P→S | `media.seek` | `positionMs` (0 to 24 h) | Absolute, from track start. The phone computes ±10 s and fine ±1/±5 s from its extrapolated position. Works only where the app allows seeking (`canSeek`). |
 | P→S | `pcvolume` | `action` (`up`/`down`/`mute`) or `level` (0–1) | Windows master volume. |
+| P→S | `browser.closeAndLock` | — | Posts WM_CLOSE to every visible window of chrome, msedge, firefox, brave, opera, vivaldi (no force-kill), replies `browser.closed {windows}`, then `LockWorkStation()`. Phone confirms first. |
 | P→S | `power` | `action` (`lock`/`sleep`/`restart`/`shutdown`), `confirm` (bool) | Destructive ones need `confirm:true`; phone UI asks first. |
 | P→S | `audio.config` | bitrate/channels/frameMs/fec | Validated against fixed ranges. |
 | S→P | `audio.state` | `streaming`, `bitrate`, `silent` | |

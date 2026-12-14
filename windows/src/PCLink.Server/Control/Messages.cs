@@ -15,6 +15,9 @@ public enum MediaAction { PlayPause, Next, Previous }
 
 public sealed record MediaCommand(MediaAction Action) : ClientMessage;
 
+/// <summary>Close all browser windows, then lock the PC. The phone confirms with the user first.</summary>
+public sealed record CloseBrowserAndLock : ClientMessage;
+
 /// <summary>Seek to a position from the start of the current track.</summary>
 public sealed record MediaSeek(long PositionMs) : ClientMessage;
 
@@ -57,6 +60,7 @@ public static class ClientMessageParser
                     _ => throw new ProtocolException("invalid_action"),
                 }),
                 "media.seek" => ParseSeek(root),
+                "browser.closeAndLock" => new CloseBrowserAndLock(),
                 _ => throw new ProtocolException("unknown_type"),
             };
         }

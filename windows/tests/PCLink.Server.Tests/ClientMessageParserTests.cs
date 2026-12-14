@@ -16,6 +16,7 @@ public class ClientMessageParserTests
         Assert.Equal(new Ping(7, 99), Parse("""{"t":"ping","id":7,"ts":99}"""));
         Assert.Equal(new MediaCommand(MediaAction.Previous), Parse("""{"t":"media","action":"prev"}"""));
         Assert.Equal(new MediaSeek(90_500), Parse("""{"t":"media.seek","positionMs":90500}"""));
+        Assert.IsType<CloseBrowserAndLock>(Parse("""{"t":"browser.closeAndLock"}"""));
     }
 
     [Theory]

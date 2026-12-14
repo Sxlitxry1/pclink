@@ -4,6 +4,7 @@ struct HomeView: View {
     @EnvironmentObject private var connection: ConnectionModel
     @EnvironmentObject private var audio: AudioModel
     @State private var confirmForget = false
+    @State private var confirmCloseAndLock = false
     let credentials: Credentials
 
     var body: some View {
@@ -50,12 +51,23 @@ struct HomeView: View {
                         Text(error).font(.footnote).foregroundStyle(.red)
                     }
                 }
+                Section("PC") {
+                    Button("Close browser and lock PC", role: .destructive) { confirmCloseAndLock = true }
+                        .disabled(connection.status != .connected)
+                    if let notice = connection.notice {
+                        Text(notice).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
                 Section {
                     Button("Forget this PC", role: .destructive) { confirmForget = true }
                 }
             }
             .listStyle(.plain)
             .navigationTitle("PCLink")
+            .confirmationDialog("Close all browser windows and lock \(credentials.pcName)? Unsaved form data in the browser is lost.",
+                                isPresented: $confirmCloseAndLock, titleVisibility: .visible) {
+                Button("Close and lock", role: .destructive) { connection.closeBrowserAndLock() }
+            }
             .confirmationDialog("Forget \(credentials.pcName)? You will need to pair again.",
                                 isPresented: $confirmForget, titleVisibility: .visible) {
                 Button("Forget", role: .destructive) { connection.forget() }
